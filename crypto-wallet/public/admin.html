@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Admin Panel — NovaWallet</title>
+<script src="/js/theme.js"></script>
+<link rel="stylesheet" href="/css/style.css" />
+<link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+<meta name="robots" content="noindex" />
+</head>
+<body>
+  <div class="nav glass">
+    <div class="brand">
+      <div class="brand-logo">₮</div>
+      <span>Nova<span class="brand-accent">Wallet</span></span>
+    </div>
+    <div class="nav-links">
+      <a href="/dashboard.html" class="nav-link">Home</a>
+      <a href="/orders.html" class="nav-link">Trade</a>
+      <a href="/earn.html" class="nav-link">Earn</a>
+      <a href="/wallet.html" class="nav-link">Wallet</a>
+      <a href="/profile.html" class="nav-link">Profile</a>
+      <div class="theme-toggle" data-action="toggle-theme" title="Toggle theme">🌓</div>
+      <a href="#" data-action="logout" class="nav-link">Logout</a>
+    </div>
+  </div>
+
+  <div class="container">
+    <h2>Admin Dashboard</h2>
+
+    <div class="grid grid-3" id="stats">
+      <div class="skeleton skeleton-card"></div>
+      <div class="skeleton skeleton-card"></div>
+      <div class="skeleton skeleton-card"></div>
+    </div>
+
+    <div class="card">
+      <h3>Pending Transactions</h3>
+      <button class="secondary sm" onclick="refreshAll()">Refresh</button>
+      <div id="pending" style="margin-top:16px;"></div>
+    </div>
+
+        <div class="card">
+      <h3>Copy Trading</h3>
+      <p class="tag" style="margin-bottom: 14px;">
+        Manage traders. "Reset & Re-seed" wipes and repopulates the default 6.
+        "Populate 100+" adds generated traders. CSV import supports bulk upload.
+      </p>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button class="danger sm" onclick="seedCopyTraders(true)">Reset & Re-seed</button>
+        <button class="secondary sm" onclick="populateCopyTraders()">Populate 100+</button>
+        <button class="secondary sm" onclick="snapshotLeaderboard()">Snapshot Week</button>
+      </div>
+      <div id="seed-copy-result" style="margin-top: 12px;"></div>
+    </div>
+
+    <div class="card">
+      <h3>Import Traders (CSV)</h3>
+      <p class="tag" style="margin-bottom: 12px;">
+        Required: <code>displayName, bio, tier, roi30d, winRate</code> ·
+        Optional: <code>followers, totalTrades, performanceFee, platformFee, aum</code>
+        <br>AUM is calculated automatically from followers and tier; add an <code>aum</code> column only to set a specific starting figure.
+      </p>
+      <input type="file" id="csv-file" accept=".csv" style="margin-bottom: 12px;" />
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button onclick="importTradersCsv()">Import CSV</button>
+        <button class="secondary" onclick="downloadCsvTemplate()">Download Template</button>
+      </div>
+      <div id="csv-import-result" style="margin-top: 12px;"></div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+        <h3 style="margin:0;">Trader Applications</h3>
+        <select id="app-filter" onchange="loadTraderApplications()" style="width:auto; margin:0;"><option value="pending">Pending</option><option value="all">All</option></select>
+      </div>
+      <div id="trader-applications" style="margin-top:12px;"></div>
+    </div>
+
+    <div class="card">
+      <h3>Copy Trading Activity</h3>
+      <div class="grid grid-3" id="copy-stats"></div>
+      <div id="copy-relations"></div>
+
+<div class="modal" id="adjust-pnl-modal">
+  <div class="modal-inner glass" style="max-width: 440px;">
+    <div class="modal-head">
+      <h3>Adjust Copy PnL</h3>
+      <button class="modal-close" onclick="closeModal('adjust-pnl-modal')">×</button>
+    </div>
+    <div id="adjust-pnl-body"></div>
+  </div>
+</div>
+
+<div class="modal" id="adjust-fees-modal">
+  <div class="modal-inner glass" style="max-width: 440px;">
+    <div class="modal-head">
+      <h3>Set Profit-Sharing Fees</h3>
+      <button class="modal-close" onclick="closeModal('adjust-fees-modal')">×</button>
+    </div>
+    <div id="adjust-fees-body"></div>
+  </div>
+</div>
+    </div>
+
+    <div class="card">
+      <h3>Global Copy Platform Fee</h3>
+      <p class="tag">This rate applies to eligible copy-trading profits platform-wide and overrides each trader's legacy platform fee. It is applied during the next fee settlement.</p>
+      <div style="display:flex;gap:10px;align-items:end;flex-wrap:wrap;max-width:460px;">
+        <div style="flex:1;min-width:160px;"><label for="copy-platform-fee">Platform fee (%)</label><input id="copy-platform-fee" type="number" min="0" max="20" step="0.1" value="2" /></div>
+        <button onclick="saveCopyPlatformFee()">Save global fee</button>
+      </div>
+      <div id="copy-platform-fee-feedback" class="tag" style="margin-top:8px;"></div>
+    </div>
+    <div class="modal" id="edit-active-copy-modal">
+      <div class="modal-inner glass" style="max-width:520px;">
+        <div class="modal-head"><h3>Edit Active Copy</h3><button class="modal-close" onclick="closeModal('edit-active-copy-modal')">×</button></div>
+        <div id="edit-active-copy-body"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Profit Sharing</h3>
+      <div class="grid grid-3" id="fee-stats"></div>
+      <h4 style="margin-top: 18px; font-size: 13px; color: var(--text-mute); text-transform: uppercase; letter-spacing: 0.08em;">Top Earning Traders</h4>
+      <div id="fee-top" style="margin-top: 10px;"></div>
+    </div>
+
+    <div class="card">
+      <h3>Broadcast Banner</h3>
+      <label>Message shown to all users</label>
+      <input id="banner-msg" placeholder="e.g. Scheduled maintenance at 20:00 UTC" />
+      <label style="display:flex; align-items:center; gap:10px; margin-bottom:14px;">
+        <input type="checkbox" id="banner-active" style="width:auto; margin:0;" />
+        <span style="font-size:13px; color: var(--text-dim);">Activate banner</span>
+      </label>
+      <button onclick="saveBanner()">Publish</button>
+
+      <div class="row" style="margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border);">
+        <div>
+          <div class="row-label">Maintenance mode</div>
+          <div class="row-sub">Blocks all API calls except auth, admin, and settings</div>
+        </div>
+        <div class="switch" id="maintenance-switch"></div>
+      </div>
+      <label style="margin-top: 12px;">Maintenance message</label>
+      <input id="maintenance-msg" placeholder="We are upgrading. Back in 15 minutes." />
+    </div>
+
+    <div class="card">
+      <h3>Users</h3>
+      <div id="users"></div>
+    </div>
+
+
+
+    <div class="modal" id="user-wallet-address-modal">
+      <div class="modal-inner glass" style="max-width:560px;">
+        <div class="modal-head">
+          <h3 id="user-wallet-address-title">User wallet addresses</h3>
+          <button class="modal-close" onclick="closeModal('user-wallet-address-modal')">×</button>
+        </div>
+        <p class="tag" style="margin-bottom:14px;">Edit the user's deposit address for each network. Changing an address does not move funds already sent to the previous address.</p>
+        <div id="user-wallet-address-fields"><div class="skeleton skeleton-row"></div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>KYC Document Review</h3>
+      <div id="kyc-queue"></div>
+    </div>
+
+    <div class="card">
+      <h3>Active Stakes</h3>
+      <div id="stakes"></div>
+    </div>
+
+    <div class="card">
+      <h3>All Transactions</h3>
+      <div id="alltx"></div>
+    </div>
+    <div class="card">
+      <h3>Customer Support Desk</h3>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;"><select id="support-filter" onchange="loadAdminSupport()"><option value="">All tickets</option><option value="open">Open</option><option value="in_progress">In progress</option><option value="waiting_user">Waiting for user</option><option value="closed">Closed</option></select><button class="secondary sm" onclick="loadAdminSupport()">Refresh</button></div>
+      <div id="admin-support"></div>
+    </div>
+    <div class="card">
+      <h3>Trading & Platform Controls</h3>
+      <div class="row"><div><div class="row-label">Internal trading engine</div><div class="row-sub">Pause new orders without closing existing positions.</div></div><div class="switch" id="trading-enabled-switch" onclick="toggleTradingEngine()"></div></div>
+      <label>Pause message</label><input id="trading-pause-message" placeholder="Trading is temporarily paused" />
+      <button class="secondary sm" onclick="saveTradingSettings()">Save pause message</button><div id="trading-controls-feedback" class="tag"></div>
+      <h4 style="margin-top:18px;">Trading pair availability</h4><div id="pair-controls"></div>
+    </div>
+    <div class="card">
+      <h3>Open Trade Positions</h3>
+      <p class="tag">Edit each position’s entry price and protective levels, preview profit or loss, and close it at an administrator-entered price.</p>
+      <div id="admin-positions"></div>
+    </div>
+    <div class="card">
+      <h3>Database Controls</h3>
+      <p class="tag">Read-only health diagnostics and a logical JSON export. Destructive database commands are intentionally not exposed in the web UI.</p>
+      <button class="secondary" onclick="loadDatabaseHealth()">Check database health</button>
+      <button onclick="exportDatabase()">Export logical backup (JSON)</button>
+      <div id="database-health" style="margin-top:12px;"></div>
+    </div>
+  </div>
+
+  <script src="/js/ui.js"></script>
+  <script src="/js/auth.js"></script>
+  <script src="/js/notifications.js"></script>
+  <script src="/js/csv-import.js"></script>
+  <script src="/js/admin.js"></script>
+  <script src="/js/admin-tools.js"></script>
+</body>
+</html>
