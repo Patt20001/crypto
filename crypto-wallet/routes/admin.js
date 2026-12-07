@@ -171,7 +171,7 @@ router.post('/transactions/:id/:action', async (req, res) => {
           const locked = Number(user.locked?.[tx.currency] || 0);
           if (locked + 1e-8 < tx.amount) throw new Error('Locked balance is inconsistent; approval stopped');
           user.set(`locked.${tx.currency}`, Number((locked - tx.amount).toFixed(12)));
-          notice = ['withdraw', 'Withdrawal approved', `${tx.amount} ${tx.currency} withdrawal approved for processing.`];
+          notice = ['withdraw', 'Withdrawal approved', `${tx.amount} ${tx.currency} withdrawal approved and processed.`];
         }
         tx.status = 'completed';
       } else {
