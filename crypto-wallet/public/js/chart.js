@@ -103,7 +103,7 @@ async function loadHistoricalCandles(pair) {
     }
     const latest = candles[candles.length - 1];
     updatePriceDisplay(latest.close, pair);
-    if (status) status.textContent = 'Market reference candles';
+    if (status) status.textContent = 'Candlestick chart';
     return;
   } catch (e) {
     console.warn('Server candle request failed; using local fallback candles:', e.message);
