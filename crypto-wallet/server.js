@@ -15,7 +15,12 @@ const app = express();
 connectDB();
 
 // Behind a reverse proxy (nginx, Cloudflare, etc.) set TRUST_PROXY=1 so rate limits use the real client IP.
-if (process.env.TRUST_PROXY) app.set('trust proxy', Number(process.env.TRUST_PROXY) || 1);
+// Hosts like Railway put a proxy in front of the app, so the real client IP arrives in X-Forwarded-For.
+// Trusting one hop is automatic on Railway / in production; set TRUST_PROXY=0 to turn it off or TRUST_PROXY=2 for two proxies.
+const proxyHops = process.env.TRUST_PROXY !== undefined
+  ? Number(process.env.TRUST_PROXY) || 0
+  : (process.env.RAILWAY_ENVIRONMENT || process.env.NODE_ENV === 'production' ? 1 : 0);
+if (proxyHops) app.set('trust proxy', proxyHops);
 
 // Security headers. CSP is left off for now because pages use inline scripts; enable it once those are externalised.
 app.use(helmet({ contentSecurityPolicy: false, crossOriginResourcePolicy: { policy: 'same-origin' } }));
