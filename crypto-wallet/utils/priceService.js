@@ -1,9 +1,11 @@
 /* Single source of market prices for the whole backend.
-   - Providers are tried in order: Binance, Bybit, CoinGecko.
+   - Providers (KuCoin, OKX, Binance, Binance.US, Bybit, CoinGecko) are tried in order; any that block this server's region are skipped for a while.
    - Every price carries the time it was fetched.
    - There are NO hardcoded fallback prices. If no sufficiently fresh price exists, callers get a
      PriceUnavailableError and money-moving operations must refuse to run.
    - USDT is the platform's unit of account and is fixed at 1. */
+
+const health = require('./providerHealth');
 
 const SYMBOLS = {
   BTC: 'bitcoin', ETH: 'ethereum', SOL: 'solana', BNB: 'binancecoin', XRP: 'ripple', ADA: 'cardano',
@@ -32,16 +34,31 @@ async function getJson(url, ms = 4000) {
   return r.json();
 }
 
+const binanceStyle = base => async symbols => {
+  const pairs = symbols.map(s => `${s}USDT`);
+  const data = await getJson(`${base}/api/v3/ticker/price?symbols=${encodeURIComponent(JSON.stringify(pairs))}`);
+  return Object.fromEntries(data.map(x => [String(x.symbol).replace(/USDT$/, ''), Number(x.price)]));
+};
+
+// Order matters only for which provider is tried first; providers that block our hosting region are skipped automatically.
 const providers = [
-  ['binance', async symbols => {
-    const pairs = symbols.map(s => `${s}USDT`);
-    const data = await getJson(`https://api.binance.com/api/v3/ticker/price?symbols=${encodeURIComponent(JSON.stringify(pairs))}`);
-    return Object.fromEntries(data.map(x => [String(x.symbol).replace(/USDT$/, ''), Number(x.price)]));
+  ['kucoin', async symbols => {
+    const data = await getJson('https://api.kucoin.com/api/v1/market/allTickers');
+    const want = new Set(symbols.map(s => `${s}-USDT`)), out = {};
+    for (const t of data?.data?.ticker || []) if (want.has(t.symbol)) out[t.symbol.replace('-USDT', '')] = Number(t.last);
+    return out;
   }],
+  ['okx', async symbols => {
+    const data = await getJson('https://www.okx.com/api/v5/market/tickers?instType=SPOT');
+    const want = new Set(symbols.map(s => `${s}-USDT`)), out = {};
+    for (const t of data?.data || []) if (want.has(t.instId)) out[t.instId.replace('-USDT', '')] = Number(t.last);
+    return out;
+  }],
+  ['binance', binanceStyle('https://api.binance.com')],
+  ['binanceus', binanceStyle('https://api.binance.us')],
   ['bybit', async symbols => {
     const data = await getJson('https://api.bybit.com/v5/market/tickers?category=spot');
-    const want = new Set(symbols.map(s => `${s}USDT`));
-    const out = {};
+    const want = new Set(symbols.map(s => `${s}USDT`)), out = {};
     for (const t of data?.result?.list || []) if (want.has(t.symbol)) out[t.symbol.replace(/USDT$/, '')] = Number(t.lastPrice);
     return out;
   }],
@@ -56,11 +73,13 @@ async function refresh(symbols) {
   let missing = symbols.slice();
   for (const [name, fetcher] of providers) {
     if (!missing.length) break;
+    if (health.isBlocked(name)) continue;
     try {
       const got = await fetcher(missing);
       for (const s of missing) if (valid(got[s])) cache[s] = { price: got[s], at: Date.now(), provider: name };
+      health.markOk(name);
       missing = missing.filter(s => !(cache[s] && Date.now() - cache[s].at < 2000));
-    } catch (e) { /* try the next provider */ }
+    } catch (e) { health.markFailure(name, e); }     // try the next provider
   }
 }
 
