@@ -89,7 +89,7 @@ router.patch('/users/:id/wallet-addresses', async (req, res) => {
       if (item.address && ['ERC20','BEP20'].includes(item.network))
         addAddressesToWebhook(item.network, [item.address.toLowerCase()]).catch(() => {});
     }
-    await notify(user._id, 'system', 'Refer & Earn', `Share your referral code and earn rewards when friends join and start using NovaWallet.`).catch(() => {});
+    await notify(user._id, 'system', 'Wallet deposit address updated', `Your deposit address has been updated. Please verify the network and address shown in your wallet before sending funds.`).catch(() => {});
     res.json({ ok: true, changed });
   } catch (e) { res.status(500).json({ error: 'Could not update wallet addresses' }); }
 });
@@ -114,7 +114,7 @@ router.post('/users/:id/balance', async (req, res) => {
       await Transaction.create([{ user: user._id, type: 'earn', category: 'admin_adjustment', direction: amount > 0 ? 'credit' : 'debit', currency, amount: Math.abs(amount), status: 'completed', note: `Balance adjustment: ${reason}`, performedBy: req.user._id }], { session });
       result = { username: user.username, balance: user.balances.get ? user.balances.get(currency) : user.balances[currency] };
     });
-    await notify(req.params.id, 'system', 'Deposit confirmed', `${amount > 0 ? '+' : ''}${amount} ${currency}: ${reason}`).catch(() => {});
+    await notify(req.params.id, 'system', 'Balance updated', `${amount > 0 ? '+' : ''}${amount} ${currency}: ${reason}`).catch(() => {});
     res.json(result);
   } catch (e) { res.status(e.message === 'User not found' ? 404 : 400).json({ error: e.message }); }
   finally { await session.endSession(); }
@@ -171,7 +171,7 @@ router.post('/transactions/:id/:action', async (req, res) => {
           const locked = Number(user.locked?.[tx.currency] || 0);
           if (locked + 1e-8 < tx.amount) throw new Error('Locked balance is inconsistent; approval stopped');
           user.set(`locked.${tx.currency}`, Number((locked - tx.amount).toFixed(12)));
-          notice = ['withdraw', 'Withdrawal approved', `${tx.amount} ${tx.currency} withdrawal approved and processed.`];
+          notice = ['withdraw', 'Withdrawal approved', `${tx.amount} ${tx.currency} withdrawal approved for processing.`];
         }
         tx.status = 'completed';
       } else {

@@ -8,6 +8,7 @@ const Settings = require('../models/Settings');
 const { auth } = require('../middleware/auth');
 const { notify } = require('../middleware/notify');
 const priceService = require('../utils/priceService');
+const candleService = require('../utils/candleService');
 const router = express.Router();
 
 // Prices are reference prices. Order-book depth and recent trades are indicative.
@@ -20,28 +21,6 @@ const MARKET_ASSETS = [
 const MARKETS = MARKET_ASSETS.map(([base, coinId, decimals]) => ({ pair: `${base}/USDT`, base, quote: 'USDT', decimals, coinId }));
 const marketByPair = new Map(MARKETS.map(m => [m.pair, m]));
 const isSupported = pair => marketByPair.has(pair);
-let priceProvider = 'binance';
-let providerCheckedAt = 0;
-
-async function detectExchange() {
-  if (Date.now() - providerCheckedAt < 60000) return priceProvider;
-  const checks = [
-    ['binance','https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT'],
-    ['bybit','https://api.bybit.com/v5/market/tickers?category=spot&symbol=BTCUSDT'],
-    ['coingecko','https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd']
-  ];
-  for (const [name,url] of checks) {
-    try {
-      const r = await fetch(url, { signal: AbortSignal.timeout(3000) });
-      if (!r.ok) continue;
-      const j = await r.json();
-      const valid = name === 'binance' ? Number(j.price) > 0 : name === 'bybit' ? Number(j.result?.list?.[0]?.lastPrice) > 0 : Number(j.bitcoin?.usd) > 0;
-      if (valid) { priceProvider = name; providerCheckedAt = Date.now(); return name; }
-    } catch {}
-  }
-  priceProvider = 'fallback'; providerCheckedAt = Date.now(); return priceProvider;
-}
-
 /* Live price for a pair, or null when no sufficiently fresh price exists (callers must then refuse to proceed). */
 async function fetchLivePrice(pair) {
   const market = marketByPair.get(pair);
@@ -157,61 +136,23 @@ router.get('/markets', auth, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// Candles are fetched server-side to avoid browser CORS/network restrictions.
-// If an exchange does not provide the selected market/interval, return a clearly
-// reference-price series so the chart remains usable.
+// Candles are fetched server-side (no browser CORS or region problems) from real exchange data only.
+// If every provider is unavailable the response is a 503: candles are never invented.
 router.get('/candles/:pair', auth, async (req, res) => {
   const pair = String(req.params.pair || '').replace('-', '/').toUpperCase();
   const market = marketByPair.get(pair);
   const interval = String(req.query.interval || '1m');
-  const intervalMs = { '1m': 60000, '5m': 300000, '15m': 900000, '1h': 3600000, '4h': 14400000, '1d': 86400000 }[interval];
   if (!market) return res.status(400).json({ error: 'Unsupported trading pair' });
-  if (!intervalMs) return res.status(400).json({ error: 'Unsupported chart interval' });
-  const symbol = `${market.base}USDT`;
-  const limit = 150;
-  const sources = [
-    async () => {
-      const r = await fetch(`https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`, { signal: AbortSignal.timeout(5000) });
-      if (!r.ok) throw new Error(`Binance HTTP ${r.status}`);
-      return (await r.json()).map(k => ({ time: Math.floor(k[0] / 1000), open: +k[1], high: +k[2], low: +k[3], close: +k[4] }));
-    },
-    async () => {
-      const bybitInterval = { '1m':'1', '5m':'5', '15m':'15', '1h':'60', '4h':'240', '1d':'D' }[interval];
-      const r = await fetch(`https://api.bybit.com/v5/market/kline?category=spot&symbol=${symbol}&interval=${bybitInterval}&limit=${limit}`, { signal: AbortSignal.timeout(5000) });
-      if (!r.ok) throw new Error(`Bybit HTTP ${r.status}`);
-      const j = await r.json();
-      if (j.retCode !== 0) throw new Error(j.retMsg || 'Bybit candle request failed');
-      return (j.result?.list || []).slice().reverse().map(k => ({ time: Math.floor(+k[0] / 1000), open: +k[1], high: +k[2], low: +k[3], close: +k[4] }));
-    }
-  ];
-  for (const source of sources) {
-    try {
-      const candles = await source();
-      if (candles.length) return res.json({ pair, interval, source: 'market-reference', candles });
-    } catch (e) { console.warn(`Candle provider failed for ${pair} (${interval}):`, e.message); }
-  }
+  if (!candleService.INTERVALS[interval]) return res.status(400).json({ error: 'Unsupported chart interval' });
+  const tail = Math.min(300, Math.max(1, parseInt(req.query.limit, 10) || 150));
   try {
-    const reference = await fetchLivePrice(pair);
-    if (!finitePositive(reference)) throw new Error('No reference price available for chart');
-    const end = Math.floor(Date.now() / intervalMs) * intervalMs;
-    let previous = reference;
-    const candles = [];
-    // A bounded random walk around the current reference price for development.
-    for (let i = limit - 1; i >= 0; i--) {
-      const time = Math.floor((end - i * intervalMs) / 1000);
-      const open = previous;
-      const change = (Math.random() - 0.5) * 0.012;
-      const close = Math.max(reference * 0.5, Math.min(reference * 1.5, open * (1 + change)));
-      const wick = Math.abs(close - open) * (0.25 + Math.random() * 1.2) + reference * 0.00015;
-      candles.push({ time, open, high: Math.max(open, close) + wick, low: Math.max(0.00000001, Math.min(open, close) - wick), close });
-      previous = close;
-    }
-    return res.json({ pair, interval, source: 'market-reference', candles });
+    const { candles, provider, stale } = await candleService.getCandles(market.base, interval, { tail });
+    res.json({ pair, interval, source: provider, stale, candles });
   } catch (e) {
-    return res.status(503).json({ error: `Chart candles unavailable: ${e.message}` });
+    res.status(e.status || 503).json({ error: e.message || 'Chart data is temporarily unavailable. Please try again shortly.' });
   }
 });
-router.get('/health', async (req, res) => { res.json({ exchange: await detectExchange(), execution: 'internal' }); });
+router.get('/health', async (req, res) => { res.json({ execution: 'internal', unavailableProviders: require('../utils/providerHealth').snapshot() }); });
 
 // Indicative order book and recent trades derived from the reference price.
 router.get('/book/:pair', auth, async (req, res) => {

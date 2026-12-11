@@ -225,7 +225,7 @@ router.post('/withdraw', auth, async (req, res) => {
       }], { session });
       tx = created[0].toObject();
     });
-    await notify(req.user._id, 'withdraw', 'Withdrawal requested', `${amount} ${currency} (${amount - rule.fee} after fee) to ${address.slice(0, 10)}… is processing.`).catch(() => {});
+    await notify(req.user._id, 'withdraw', 'Withdrawal requested', `${amount} ${currency} (${amount - rule.fee} after fee) to ${address.slice(0, 10)}… is awaiting review.`).catch(() => {});
     res.status(201).json(tx);
   } catch (e) { res.status(/Insufficient|already been used/.test(e.message) ? 400 : 500).json({ error: e.message }); }
   finally { await session.endSession(); }
