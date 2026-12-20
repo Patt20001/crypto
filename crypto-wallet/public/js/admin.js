@@ -584,3 +584,31 @@ async function rejectApplication(id) {
   try { await api(`/api/copy/admin/applications/${id}/reject`, { method: 'POST', body: JSON.stringify({ note }) }); toast('Application rejected', 'success'); loadTraderApplications(); }
   catch (e) { toast(e.message, 'error'); }
 }
+
+
+/* ============ DEPOSIT RECOVERY / WEBHOOKS ============ */
+async function recoverDeposit() {
+  const network = document.getElementById('rec-network').value;
+  const txHash = document.getElementById('rec-hash').value.trim();
+  const out = document.getElementById('rec-result');
+  if (!txHash) return toast('Enter a transaction hash', 'warn');
+  if (!(await confirmAction({ title: 'Recover this deposit?', message: 'It is verified on-chain first. If it paid a user deposit address it is credited once it has enough confirmations.', details: [['Network', network], ['Transaction', txHash.slice(0, 18) + '…']], confirmText: 'Recover' }))) return;
+  await withBusy(document.getElementById('rec-btn'), 'Checking…', async () => {
+    try {
+      const r = await api('/api/admin/deposits/recover', { method: 'POST', body: JSON.stringify({ network, txHash }) });
+      out.textContent = r.message || r.results.map(x => `${x.amount} ${x.currency} → ${x.toAddress.slice(0, 12)}… : ${x.result}`).join('\n') + (r.sweep ? `\nCredited now: ${r.sweep.credited}` : '');
+      toast(r.message ? 'Nothing to credit' : 'Deposit processed', r.message ? 'warn' : 'success');
+    } catch (e) { out.textContent = e.message; toast(e.message, 'error'); }
+  });
+}
+
+async function resyncWebhooks() {
+  if (!(await confirmAction({ title: 'Re-sync webhook addresses?', message: 'Every user deposit address is registered with the Alchemy webhooks again. This is safe to repeat.', confirmText: 'Re-sync' }))) return;
+  await withBusy(document.getElementById('resync-btn'), 'Syncing…', async () => {
+    try {
+      const r = await api('/api/admin/webhooks/resync', { method: 'POST', body: JSON.stringify({}) });
+      document.getElementById('rec-result').textContent = Object.entries(r).map(([n, v]) => `${n}: ${v.addresses} address(es) — ${v.ok ? 'OK' : 'FAILED (check ALCHEMY_AUTH_TOKEN / webhook id)'}`).join('\n');
+      toast('Re-sync finished', 'success');
+    } catch (e) { toast(e.message, 'error'); }
+  });
+}

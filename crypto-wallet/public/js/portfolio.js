@@ -24,7 +24,7 @@ async function load(firstLoad = true) {
           <div class="tag">${h.pct.toFixed(1)}%</div>
         </div>
         <div class="balance" style="font-size:22px;">$${h.usd.toLocaleString(undefined, { maximumFractionDigits: 2 })}</div>
-        <div class="tag" style="margin-top:6px;">${h.amount.toFixed(h.symbol === 'USDT' ? 2 : 6)} ${h.symbol} @ $${h.price.toLocaleString()}</div>
+        <div class="tag" style="margin-top:6px;">${h.amount.toFixed(h.symbol === 'USDT' ? 2 : h.symbol === 'BTC' ? 8 : 6)} ${h.symbol} @ $${h.price.toLocaleString()}</div>
       </div>`).join('') || emptyState('💼', 'No holdings yet', 'Deposit funds to start building your portfolio.', { label: 'Make a deposit', href: '/wallet.html' });
 
     if (pnl.positions && pnl.positions.length) {

@@ -71,6 +71,20 @@
     </div>
 
     <div class="card">
+      <h3>Deposit Recovery &amp; Webhooks</h3>
+      <p class="tag" style="margin-bottom:12px;">If a deposit arrived on-chain but was never credited (for example while a webhook was paused), enter its transaction hash. It is looked up on the blockchain and credited once it has enough confirmations.</p>
+      <div class="grid grid-2">
+        <div><label>Network</label><select id="rec-network"><option value="ERC20">Ethereum (ERC20)</option><option value="BEP20">BNB Chain (BEP20)</option><option value="BTC">Bitcoin</option></select></div>
+        <div><label>Transaction hash / ID</label><input id="rec-hash" placeholder="0x… or Bitcoin txid" /></div>
+      </div>
+      <div style="display:flex; gap:10px; flex-wrap:wrap;">
+        <button id="rec-btn" onclick="recoverDeposit()">Recover deposit</button>
+        <button class="secondary" id="resync-btn" onclick="resyncWebhooks()">Re-sync webhook addresses</button>
+      </div>
+      <div id="rec-result" class="tag" style="margin-top:12px; white-space:pre-wrap;"></div>
+    </div>
+
+    <div class="card">
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
         <h3 style="margin:0;">Trader Applications</h3>
         <select id="app-filter" onchange="loadTraderApplications()" style="width:auto; margin:0;"><option value="pending">Pending</option><option value="all">All</option></select>

@@ -115,7 +115,8 @@ const userSchema = new mongoose.Schema({
   // ============================================================
   depositAddressIndex: { type: Number, default: null },
   depositAddresses: {
-    TRC20: { type: String, default: '' },
+    BTC:   { type: String, default: '' },
+    TRC20: { type: String, default: '' },   // legacy: Tron is no longer offered; kept so old data isn't lost
     ERC20: { type: String, default: '' },
     BEP20: { type: String, default: '' }
   },

@@ -8,6 +8,7 @@ let positionsInterval = null;
 let balances = { USDT: 0, BTC: 0, ETH: 0 };
 let markets = [];
 let currentMarketPrice = 0;
+let priceAutofill = true;      // prefill the limit price once per pair, from that pair's own price
 let chartInterval = '1m';
 
 if (user) {
@@ -32,15 +33,13 @@ async function init() {
 
 window.selectPair = async function (pair) {
   currentPair = pair;
-  const pairSelect = document.getElementById('market-list');
-  if (pairSelect && pairSelect.value !== pair) pairSelect.value = pair;
-
-  await Promise.all([refreshBook(), refreshTrades()]);
+  // Drop everything that belonged to the previous pair so it can't leak into this one
+  currentMarketPrice = 0;
+  priceAutofill = true;
   const priceInput = document.getElementById('order-price');
-  if (priceInput && document.getElementById('order-type').value === 'limit' && currentMarketPrice > 0) {
-    const market = markets.find(m => m.pair === pair);
-    priceInput.value = currentMarketPrice.toFixed(market?.decimals ?? 2);
-  }
+  if (priceInput) priceInput.value = '';
+  const priceEl = document.getElementById('pair-price');
+  if (priceEl) priceEl.textContent = '—';
   const slInput = document.getElementById('order-sl');
   const tpInput = document.getElementById('order-tp');
   if (slInput) slInput.value = '';
@@ -49,11 +48,11 @@ window.selectPair = async function (pair) {
   updateSubmitLabel();
   updateAvailHint();
 
-  // Switch the chart AFTER init completes (guard with await)
+  refreshBook(); refreshTrades();          // load the new pair immediately instead of waiting for the next tick
   if (window.switchTradePair) {
     await window.switchTradePair(pair);
   }
-}; 
+};
 
 async function loadMarkets() {
   try {
@@ -158,9 +157,18 @@ window.updateOrderTotal = function () {
 };
 
 async function refreshBook() {
+  const pair = currentPair;
   try {
-    const data = await api(`/api/orders/book/${currentPair.replace('/', '-')}`);
+    const data = await api(`/api/orders/book/${pair.replace('/', '-')}`);
+    if (pair !== currentPair) return;               // response is for a pair the user already left
     currentMarketPrice = Number(data.mid) || 0;
+    if (priceAutofill && currentMarketPrice > 0) {
+      const pi = document.getElementById('order-price');
+      if (pi && document.getElementById('order-type').value === 'limit') {
+        pi.value = currentMarketPrice.toFixed(markets.find(m => m.pair === pair)?.decimals ?? 2);
+      }
+      priceAutofill = false;
+    }
     document.getElementById('pair-price').textContent = `$${data.mid.toLocaleString()}`;
     updateOrderTotal();
 
@@ -190,8 +198,10 @@ async function refreshBook() {
 }
 
 async function refreshTrades() {
+  const pair = currentPair;
   try {
-    const trades = await api(`/api/orders/trades/${currentPair.replace('/', '-')}`);
+    const trades = await api(`/api/orders/trades/${pair.replace('/', '-')}`);
+    if (pair !== currentPair) return;
     document.getElementById('trades').innerHTML = `
       <div class="table-wrap"><table>
         <thead><tr><th>Time</th><th>Side</th><th>Price</th><th>Amount</th></tr></thead>

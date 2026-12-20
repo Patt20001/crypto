@@ -59,7 +59,7 @@ router.get('/users/:id/wallet-addresses', async (req, res) => {
   } catch (e) { res.status(400).json({ error: 'Could not load user wallet addresses' }); }
 });
 router.patch('/users/:id/wallet-addresses', async (req, res) => {
-  const allowed = ['TRC20','ERC20','BEP20'];
+  const allowed = ['BTC','ERC20','BEP20'];
   const changes = req.body.addresses && typeof req.body.addresses === 'object'
     ? req.body.addresses
     : { [String(req.body.network || '').toUpperCase()]: req.body.address };
@@ -68,7 +68,7 @@ router.patch('/users/:id/wallet-addresses', async (req, res) => {
     return res.status(400).json({ error: 'Provide a non-empty valid address for each changed network' });
   for (const [network, address] of entries) {
     if (!address) continue;
-    const valid = network === 'TRC20' ? /^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(address) : /^0x[a-fA-F0-9]{40}$/.test(address);
+    const valid = network === 'BTC' ? require('../utils/btc').isValidBtcAddress(address) : /^0x[a-fA-F0-9]{40}$/.test(address);
     if (!valid) return res.status(400).json({ error: `Invalid ${network} address format` });
   }
   try {
@@ -86,12 +86,35 @@ router.patch('/users/:id/wallet-addresses', async (req, res) => {
     await user.save();
     const { addAddressesToWebhook } = require('../utils/alchemyWebhook');
     for (const item of changed) {
-      if (item.address && ['ERC20','BEP20'].includes(item.network))
-        addAddressesToWebhook(item.network, [item.address.toLowerCase()]).catch(() => {});
+      if (item.address && ['ERC20','BEP20','BTC'].includes(item.network))
+        addAddressesToWebhook(item.network, [item.address]).catch(() => {});
     }
-    await notify(user._id, 'system', 'Refer & Earn', `Share your referral code and earn rewards when friends join and start using NovaWallet.`).catch(() => {});
+    await notify(user._id, 'system', 'Wallet deposit address updated', `Your deposit address has been updated. Please verify the network and address shown in your wallet before sending funds.`).catch(() => {});
     res.json({ ok: true, changed });
   } catch (e) { res.status(500).json({ error: 'Could not update wallet addresses' }); }
+});
+
+/* Credit a deposit that was missed (looked up on-chain by transaction hash). */
+router.post('/deposits/recover', async (req, res) => {
+  try {
+    const network = String(req.body.network || '').toUpperCase();
+    const txHash = String(req.body.txHash || '').trim();
+    const { recoverDeposit } = require('../utils/depositRecovery');
+    const { confirmPendingDeposits } = require('../middleware/blockchainWatcher');
+    const { results } = await recoverDeposit(network, txHash);
+    console.log(`[admin] ${req.user.username} ran deposit recovery for ${network} ${txHash}:`, JSON.stringify(results));
+    if (!results.length) return res.json({ results, message: 'No transfer to a NovaWallet deposit address was found in that transaction.' });
+    const sweep = await confirmPendingDeposits();     // credits immediately if it already has enough confirmations
+    res.json({ results, sweep });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+/* Re-register every deposit address with the Alchemy webhooks. */
+router.post('/webhooks/resync', async (req, res) => {
+  try {
+    const { resyncAllAddresses } = require('../utils/alchemyWebhook');
+    res.json(await resyncAllAddresses());
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.post('/users/:id/ban', async (req, res) => {
@@ -114,7 +137,7 @@ router.post('/users/:id/balance', async (req, res) => {
       await Transaction.create([{ user: user._id, type: 'earn', category: 'admin_adjustment', direction: amount > 0 ? 'credit' : 'debit', currency, amount: Math.abs(amount), status: 'completed', note: `Balance adjustment: ${reason}`, performedBy: req.user._id }], { session });
       result = { username: user.username, balance: user.balances.get ? user.balances.get(currency) : user.balances[currency] };
     });
-    await notify(req.params.id, 'system', 'Deposit confirmed', `${amount > 0 ? '+' : ''}${amount} ${currency}: ${reason}`).catch(() => {});
+    await notify(req.params.id, 'system', 'Balance updated', `${amount > 0 ? '+' : ''}${amount} ${currency}: ${reason}`).catch(() => {});
     res.json(result);
   } catch (e) { res.status(e.message === 'User not found' ? 404 : 400).json({ error: e.message }); }
   finally { await session.endSession(); }
@@ -171,7 +194,7 @@ router.post('/transactions/:id/:action', async (req, res) => {
           const locked = Number(user.locked?.[tx.currency] || 0);
           if (locked + 1e-8 < tx.amount) throw new Error('Locked balance is inconsistent; approval stopped');
           user.set(`locked.${tx.currency}`, Number((locked - tx.amount).toFixed(12)));
-          notice = ['withdraw', 'Withdrawal approved', `${tx.amount} ${tx.currency} withdrawal approved and processed.`];
+          notice = ['withdraw', 'Withdrawal approved', `${tx.amount} ${tx.currency} withdrawal approved for processing.`];
         }
         tx.status = 'completed';
       } else {

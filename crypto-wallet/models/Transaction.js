@@ -20,6 +20,7 @@ const txSchema = new mongoose.Schema({
   network: { type: String, default: '' },
   txHash:  { type: String, default: '', index: true },
   performedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+  blockNumber: { type: Number, default: 0 },          // block (height) that includes an on-chain deposit; confirmations are counted from it
   confirmations: { type: Number, default: 0 },
   requiredConfirmations: { type: Number, default: 0 },
   createdAt: { type: Date, default: Date.now },

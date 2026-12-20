@@ -12,7 +12,16 @@ const { deriveAddress } = require('../utils/hdwallet');
 const { addAddressesToWebhook } = require('../utils/alchemyWebhook');
 const router = express.Router();
 
-const SUPPORTED_NETWORKS = ['TRC20', 'ERC20', 'BEP20'];
+const { NETWORK_IDS, EVM_NETWORKS, NETWORKS, currencyRule, requiredConfirmations, byId } = require('../utils/networkConfig');
+const { isValidBtcAddress } = require('../utils/btc');
+const SUPPORTED_NETWORKS = NETWORK_IDS;
+
+/* Valid destination/deposit address for a network */
+function validAddress(network, address) {
+  if (network === 'BTC') return isValidBtcAddress(address);
+  if (EVM_NETWORKS.includes(network)) return /^0x[a-fA-F0-9]{40}$/.test(address);
+  return false;
+}
 
 /* Assign the next available address index, then derive addresses */
 async function ensureAllAddresses(user) {
@@ -23,8 +32,8 @@ async function ensureAllAddresses(user) {
     user.depositAddressIndex = (lastUser?.depositAddressIndex ?? -1) + 1;
   }
 
-  const SUPPORTED_NETWORKS = ['TRC20', 'ERC20', 'BEP20'];
-  const newAddresses = { ERC20: [], BEP20: [] };
+  const newAddresses = {};
+  let changed = user.isModified('depositAddressIndex');
 
   if (!user.depositAddresses) user.depositAddresses = {};
 
@@ -32,23 +41,19 @@ async function ensureAllAddresses(user) {
     if (!user.depositAddresses[network]) {
       try {
         user.depositAddresses[network] = deriveAddress(network, user.depositAddressIndex);
-        if (network === 'ERC20' || network === 'BEP20') {
-          newAddresses[network].push(user.depositAddresses[network].toLowerCase());
-        }
+        (newAddresses[network] = newAddresses[network] || []).push(user.depositAddresses[network]);
+        changed = true;
       } catch (e) {
         console.warn(`Could not derive ${network} address for ${user.username}:`, e.message);
       }
     }
   }
 
-  await user.save();
+  if (changed) await user.save();
 
-  // Register new EVM addresses with Alchemy webhooks (non-blocking)
-  if (newAddresses.ERC20.length) {
-    addAddressesToWebhook('ERC20', newAddresses.ERC20).catch(() => {});
-  }
-  if (newAddresses.BEP20.length) {
-    addAddressesToWebhook('BEP20', newAddresses.BEP20).catch(() => {});
+  // Register new addresses with the Alchemy webhooks (non-blocking). If one fails, an admin can re-sync all addresses.
+  for (const [network, addresses] of Object.entries(newAddresses)) {
+    addAddressesToWebhook(network, addresses).catch(() => {});
   }
 
   return user;
@@ -76,8 +81,9 @@ router.get('/limits', auth, async (req, res) => {
     status: { $in: ['pending', 'completed'] },
     createdAt: { $gte: since }
   });
-  const used = txs.reduce((s, t) => s + t.amount, 0);
-  res.json({
+  const { getDailyUsage } = require('../middleware/limits');
+  const { used, approximate } = await getDailyUsage(user);
+  res.json({ approximate,
     kycStatus: user.kycStatus,
     limit: limit === Infinity ? null : limit,
     used,
@@ -99,20 +105,13 @@ router.get('/transactions/:id', auth, async (req, res) => {
 /* Manual deposit fallback — creates a pending deposit for admin review */
 router.post('/deposit', auth, async (req, res) => {
   try {
-    const { currency = 'USDT', network = 'TRC20', note = '' } = req.body;
+    const { currency = 'USDT', network = 'ERC20', note = '' } = req.body;
 
-    const SUPPORTED = {
-      TRC20: ['USDT'],
-      ERC20: ['USDT', 'ETH'],
-      BEP20: ['USDT', 'BNB']
-    };
-    if (!SUPPORTED[network]?.includes(currency)) {
+    if (!currencyRule(network, currency)) {
       return res.status(400).json({ error: `Unsupported asset/network combination` });
     }
 
-    const requiredConfs = {
-      TRC20: 19, ERC20: 12, BEP20: 15
-    }[network];
+    const requiredConfs = requiredConfirmations(network);
 
     const user = await User.findById(req.user._id);
 
@@ -165,19 +164,14 @@ router.post('/withdraw', auth, async (req, res) => {
   const address = String(req.body.address || '').trim();
   const note = String(req.body.note || '').slice(0, 500);
   const code = String(req.body.code || '').replace(/\s/g, '');
-  const fees = {
-    TRC20: { USDT: { fee: 1, min: 10 } },
-    ERC20: { USDT: { fee: 8, min: 20 }, ETH: { fee: 0.003, min: 0.005 } },
-    BEP20: { USDT: { fee: 0.5, min: 5 }, BNB: { fee: 0.001, min: 0.05 } }
-  };
-  const rule = fees[network]?.[currency];
+  const cfg = currencyRule(network, currency);
+  const rule = cfg ? { fee: cfg.fee, min: cfg.minWithdraw } : null;
   if (!Number.isFinite(amount) || amount <= 0 || amount > 100000000) return res.status(400).json({ error: 'Enter a valid withdrawal amount' });
   if (!rule) return res.status(400).json({ error: 'Unsupported asset/network combination' });
   if (amount < rule.min) return res.status(400).json({ error: `Minimum withdrawal is ${rule.min} ${currency}` });
   if (amount <= rule.fee) return res.status(400).json({ error: `Amount must exceed the ${rule.fee} ${currency} network fee` });
   if (!address || address.length < 10 || address.length > 200) return res.status(400).json({ error: 'Invalid destination address' });
-  if (network === 'TRC20' && !/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(address)) return res.status(400).json({ error: 'Invalid TRC20 address format' });
-  if (['ERC20','BEP20'].includes(network) && !/^0x[a-fA-F0-9]{40}$/.test(address)) return res.status(400).json({ error: `Invalid ${network} address format` });
+  if (!validAddress(network, address)) return res.status(400).json({ error: `Invalid ${byId(network)?.name || network} address` });
 
   const user = await User.findById(req.user._id);
   if (!user) return res.status(404).json({ error: 'User not found' });
@@ -197,10 +191,9 @@ router.post('/withdraw', auth, async (req, res) => {
     recoveryCode = (user.twoFARecoveryCodes || []).includes(code.toUpperCase());
     if (!isTotp && !recoveryCode) return res.status(400).json({ error: 'Invalid 2FA code' });
   }
-  if (currency === 'USDT') {
-    const check = await checkWithdrawLimit(user, amount);
-    if (!check.ok) return res.status(400).json({ error: check.message });
-  }
+  // Daily limit applies to every asset, valued in USD at current prices
+  const check = await checkWithdrawLimit(user, amount, currency);
+  if (!check.ok) return res.status(check.unavailable ? 503 : 400).json({ error: check.message });
 
   const session = await mongoose.startSession();
   let tx;
@@ -225,7 +218,7 @@ router.post('/withdraw', auth, async (req, res) => {
       }], { session });
       tx = created[0].toObject();
     });
-    await notify(req.user._id, 'withdraw', 'Withdrawal requested', `${amount} ${currency} (${amount - rule.fee} after fee) to ${address.slice(0, 10)}… is processing.`).catch(() => {});
+    await notify(req.user._id, 'withdraw', 'Withdrawal requested', `${amount} ${currency} (${amount - rule.fee} after fee) to ${address.slice(0, 10)}… is awaiting review.`).catch(() => {});
     res.status(201).json(tx);
   } catch (e) { res.status(/Insufficient|already been used/.test(e.message) ? 400 : 500).json({ error: e.message }); }
   finally { await session.endSession(); }
@@ -235,13 +228,7 @@ router.post('/withdraw', auth, async (req, res) => {
    WITHDRAWAL WHITELIST
    ============================================================ */
 const WHITELIST_COOLDOWN_HOURS = Number(process.env.WHITELIST_COOLDOWN_HOURS || 24);
-const addressKey = a => (/^0x/i.test(a) ? a.toLowerCase() : a);
-
-function validAddress(network, address) {
-  if (network === 'TRC20') return /^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(address);
-  if (network === 'ERC20' || network === 'BEP20') return /^0x[a-fA-F0-9]{40}$/.test(address);
-  return false;
-}
+const addressKey = a => (/^(0x|bc1)/i.test(a) ? a.toLowerCase() : a);   // EVM and bech32 addresses are case-insensitive; legacy Bitcoin addresses are not
 
 /* Verifies the 2FA code when the account has 2FA on. Returns an error string or null. */
 function check2FA(user, code) {

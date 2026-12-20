@@ -1,6 +1,8 @@
 const express = require('express');
 const Address = require('../models/Address');
 const { auth } = require('../middleware/auth');
+const { NETWORK_IDS } = require('../utils/networkConfig');
+const { isValidBtcAddress } = require('../utils/btc');
 const router = express.Router();
 
 router.get('/', auth, async (req, res) => {
@@ -9,8 +11,11 @@ router.get('/', auth, async (req, res) => {
 });
 
 router.post('/', auth, async (req, res) => {
-  const { label, address, network = 'TRC20' } = req.body;
+  const { label, address, network = 'ERC20' } = req.body;
   if (!label || !address) return res.status(400).json({ error: 'Label and address required' });
+  if (!NETWORK_IDS.includes(network)) return res.status(400).json({ error: 'Unsupported network' });
+  const valid = network === 'BTC' ? isValidBtcAddress(address) : /^0x[a-fA-F0-9]{40}$/.test(address);
+  if (!valid) return res.status(400).json({ error: `Invalid ${network} address` });
   try {
     const a = await Address.create({ user: req.user._id, label, address, network });
     res.json(a);

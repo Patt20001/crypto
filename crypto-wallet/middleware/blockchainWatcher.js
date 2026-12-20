@@ -1,226 +1,206 @@
+/* On-chain deposit handling (Bitcoin, Ethereum/ERC20, BNB Chain/BEP20).
+
+   Flow:
+   1. Alchemy webhooks tell us a transfer to one of our deposit addresses was mined  -> handleTransfer() records a PENDING deposit.
+   2. confirmPendingDeposits() runs on a timer and reads PENDING deposits from the DATABASE (not from memory), so a restart or
+      redeploy never loses track of a deposit. When a deposit has enough confirmations it is credited exactly once.            */
+
 const mongoose = require('mongoose');
 const User = require('../models/User');
 const Transaction = require('../models/Transaction');
 const { notify } = require('./notify');
+const health = require('../utils/providerHealth');
+const { NETWORK_IDS, EVM_NETWORKS, currencyRule, requiredConfirmations } = require('../utils/networkConfig');
 
-/* TronWeb import (v5/v6/v7 compatible) */
-let TronWeb;
-try {
-  const tronModule = require('tronweb');
-  TronWeb = tronModule.TronWeb || tronModule.default || tronModule;
-  if (typeof TronWeb !== 'function') throw new Error('TronWeb is not a constructor');
-} catch (e) {
-  console.warn('⚠️ TronWeb could not be loaded:', e.message);
-  TronWeb = null;
-}
-
-const USDT_CONTRACTS = {
-  TRC20: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t',
-  ERC20: '0xdAC17F958D2ee523a2206206994597C13D831ec7',
-  BEP20: '0x55d398326f99059fF775485246999027B3197955'
-};
-
-const REQUIRED_CONFIRMATIONS = {
-  TRC20: 19,
-  ERC20: 12,
-  BEP20: 15
-};
-
+const alchemyKey = process.env.ALCHEMY_API_KEY;
 const RPC_URLS = {
-  ERC20: process.env.ERC20_RPC_URL || 'https://eth.merkle.io',
-  BEP20: process.env.BEP20_RPC_URL || 'https://bsc-rpc.publicnode.com'
+  ERC20: process.env.ERC20_RPC_URL || (alchemyKey ? `https://eth-mainnet.g.alchemy.com/v2/${alchemyKey}` : 'https://ethereum-rpc.publicnode.com'),
+  BEP20: process.env.BEP20_RPC_URL || (alchemyKey ? `https://bnb-mainnet.g.alchemy.com/v2/${alchemyKey}` : 'https://bsc-rpc.publicnode.com')
 };
+const BTC_RPC_URL = process.env.BTC_RPC_URL || '';   // optional: an Alchemy (or any) Bitcoin JSON-RPC endpoint
 
-const lastScannedBlock = { TRC20: 0 };
-const errorState = { TRC20: 0 };
-const MAX_REPORTED_ERRORS = 3;
+const round = n => Number(Number(n).toFixed(12));
 
-function logOnce(network, msg) {
-  if (errorState[network] < MAX_REPORTED_ERRORS) {
-    console.warn(`[${network}] ${msg}`);
-    errorState[network]++;
-  }
+/* Errors are reported at most once every 5 minutes per key, so a persistent problem is visible but doesn't flood the logs. */
+const lastLogged = Object.create(null);
+function logError(key, msg) {
+  if (Date.now() - (lastLogged[key] || 0) < 5 * 60_000) return;
+  lastLogged[key] = Date.now();
+  console.error(`[deposits] ${key}: ${msg}`);
 }
 
-/* ============ TRC20 polling ============ */
-async function scanTron() {
-  if (!TronWeb) return;
+/* ---------------- chain access ---------------- */
+async function rpc(url, method, params = []) {
+  const r = await fetch(url, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal: AbortSignal.timeout(8000)
+  });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const j = await r.json();
+  if (j.error) throw new Error(j.error.message || 'RPC error');
+  return j.result;
+}
+
+async function getTipHeight(network) {
+  if (EVM_NETWORKS.includes(network)) return parseInt(await rpc(RPC_URLS[network], 'eth_blockNumber'), 16);
+  if (network === 'BTC') {
+    const sources = [
+      ...(BTC_RPC_URL ? [['btc-rpc', async () => Number(await rpc(BTC_RPC_URL, 'getblockcount'))]] : []),
+      ['mempool', async () => Number(await (await fetch('https://mempool.space/api/blocks/tip/height', { signal: AbortSignal.timeout(6000) })).text())],
+      ['blockstream', async () => Number(await (await fetch('https://blockstream.info/api/blocks/tip/height', { signal: AbortSignal.timeout(6000) })).text())]
+    ];
+    for (const [name, fn] of sources) {
+      if (health.isBlocked(name)) continue;
+      try { const h = await fn(); if (Number.isInteger(h) && h > 0) { health.markOk(name); return h; } throw new Error('bad height'); }
+      catch (e) { health.markFailure(name, e); }
+    }
+    throw new Error('no Bitcoin block height source reachable');
+  }
+  throw new Error(`Unsupported network ${network}`);
+}
+
+/* ---------------- recording deposits ---------------- */
+async function findUserByAddress(network, address) {
+  const field = `depositAddresses.${network}`;
+  if (EVM_NETWORKS.includes(network)) {
+    // Stored addresses are checksummed (mixed case) while webhooks send lower case: compare case-insensitively.
+    if (!/^0x[a-fA-F0-9]{40}$/.test(address)) return null;
+    return User.findOne({ [field]: new RegExp(`^${address}$`, 'i') });
+  }
+  return User.findOne({ [field]: { $in: [address, address.toLowerCase()] } });
+}
+
+/* Records an on-chain deposit as PENDING. Returns 'created' | 'duplicate' | 'unknown-address' | 'below-minimum' | 'invalid'. */
+async function handleTransfer({ network, toAddress, amount, txHash, currency, blockNumber = 0, confirmations = 0 }) {
+  amount = Number(amount);
+  if (!NETWORK_IDS.includes(network) || !toAddress || !txHash || !(amount > 0)) return 'invalid';
+  const rule = currencyRule(network, currency);
+  if (!rule) return 'invalid';
+
+  const user = await findUserByAddress(network, String(toAddress));
+  if (!user) return 'unknown-address';
+  if (await Transaction.exists({ network, txHash })) return 'duplicate';
+
+  const base = {
+    user: user._id, type: 'deposit', currency, amount: round(amount), network, txHash,
+    address: user.depositAddresses[network], blockNumber, confirmations,
+    requiredConfirmations: requiredConfirmations(network)
+  };
+
   try {
-    const tron = new TronWeb({
-      fullHost: 'https://api.trongrid.io',
-      headers: process.env.TRONGRID_API_KEY
-        ? { 'TRON-PRO-API-KEY': process.env.TRONGRID_API_KEY }
-        : {}
+    if (amount < rule.minDeposit) {
+      await Transaction.create({ ...base, status: 'rejected', note: `Deposit below the minimum of ${rule.minDeposit} ${currency}. Contact support if you need help.` });
+      await notify(user._id, 'deposit', 'Deposit below minimum',
+        `${amount} ${currency} was received but is below the ${rule.minDeposit} ${currency} minimum, so it was not credited. Contact support for help.`).catch(() => {});
+      return 'below-minimum';
+    }
+    await Transaction.create({ ...base, status: 'pending', note: `On-chain ${currency} deposit via ${network}` });
+  } catch (e) {
+    if (e.code === 11000) return 'duplicate';      // same transaction reported twice (webhook retry)
+    throw e;
+  }
+
+  console.log(`💰 ${amount} ${currency} → ${user.username} (${network}) tx ${txHash.slice(0, 12)}…`);
+  await notify(user._id, 'deposit', 'Deposit detected',
+    `${amount} ${currency} received — awaiting ${requiredConfirmations(network)} confirmations`).catch(() => {});
+  return 'created';
+}
+
+/* A Bitcoin block containing a deposit was removed by a chain reorganisation. */
+async function markRemoved(network, txHash) {
+  const tx = await Transaction.findOne({ network, txHash, type: 'deposit' });
+  if (!tx) return 'unknown';
+  if (tx.status === 'pending') {
+    await Transaction.updateOne({ _id: tx._id, status: 'pending' }, { $set: { status: 'rejected', note: 'Removed by a blockchain reorganisation', updatedAt: new Date() } });
+    return 'rejected';
+  }
+  console.error(`[deposits] ALERT: ${network} deposit ${txHash} was already credited but its block was reorganised away — review manually`);
+  return 'needs-review';
+}
+
+/* ---------------- confirmations + crediting ---------------- */
+async function creditDeposit(txId, confirmations) {
+  const session = await mongoose.startSession();
+  let credited = null;
+  try {
+    await session.withTransaction(async () => {
+      credited = null;
+      // Only the process that moves pending -> completed may credit the wallet (prevents double credit).
+      const claimed = await Transaction.findOneAndUpdate(
+        { _id: txId, status: 'pending' },
+        { $set: { confirmations, status: 'completed', updatedAt: new Date() } },
+        { new: true, session }
+      );
+      if (!claimed) return;
+      const user = await User.findById(claimed.user).session(session);
+      if (!user) throw new Error('Deposit owner not found');
+      user.set(`balances.${claimed.currency}`, round(Number(user.balances?.[claimed.currency] || 0) + claimed.amount));
+      await user.save({ session });
+      credited = { id: user._id, username: user.username, amount: claimed.amount, currency: claimed.currency };
     });
+  } finally { await session.endSession(); }
+  if (credited) {
+    await notify(credited.id, 'deposit', 'Deposit confirmed', `${credited.amount} ${credited.currency} credited to your wallet`).catch(() => {});
+    console.log(`✅ Credited ${credited.amount} ${credited.currency} to ${credited.username}`);
+  }
+  return !!credited;
+}
 
-    const currentBlock = await tron.trx.getCurrentBlock();
-    const blockNum = currentBlock.block_header.raw_data.number;
+let sweeping = false;
+async function confirmPendingDeposits() {
+  if (sweeping) return { checked: 0, credited: 0 };
+  sweeping = true;
+  let checked = 0, credited = 0;
+  try {
+    const pending = await Transaction.find({ type: 'deposit', status: 'pending', network: { $in: NETWORK_IDS }, txHash: { $gt: '' } })
+      .sort({ createdAt: 1 }).limit(500);
+    if (!pending.length) return { checked, credited };
 
-    if (!lastScannedBlock.TRC20) {
-      lastScannedBlock.TRC20 = blockNum - 1;
-      return;
+    const tips = {};
+    for (const net of new Set(pending.map(t => t.network))) {
+      try { tips[net] = await getTipHeight(net); } catch (e) { logError(`${net} tip`, e.message); }
     }
 
-    const toScan = Math.min(blockNum, lastScannedBlock.TRC20 + 20);
-
-    for (let b = lastScannedBlock.TRC20 + 1; b <= toScan; b++) {
+    for (const tx of pending) {
+      const tip = tips[tx.network];
+      if (!tip) continue;
+      checked++;
       try {
-        const block = await tron.trx.getBlockByNumber(b);
-        if (!block?.transactions) continue;
-
-        for (const tx of block.transactions) {
-          const contract = tx.raw_data?.contract?.[0];
-          if (!contract || contract.type !== 'TriggerSmartContract') continue;
-
-          const contractAddress = tron.address.fromHex(contract.parameter.value.contract_address);
-          if (contractAddress !== USDT_CONTRACTS.TRC20) continue;
-
-          const data = contract.parameter.value.data;
-          if (!data.startsWith('a9059cbb')) continue;
-
-          const toHex = '41' + data.slice(32, 72);
-          const toAddress = tron.address.fromHex(toHex);
-          const amount = parseInt(data.slice(72, 136), 16) / 1e6;
-
-          await handleTransfer({
-            network: 'TRC20',
-            toAddress,
-            amount,
-            txHash: tx.txID,
-            currency: 'USDT'
-          });
+        let blockNumber = tx.blockNumber;
+        if (!blockNumber && EVM_NETWORKS.includes(tx.network)) {          // older records: look the block up
+          const receipt = await rpc(RPC_URLS[tx.network], 'eth_getTransactionReceipt', [tx.txHash]);
+          if (!receipt || !receipt.blockNumber) continue;                  // not mined yet
+          if (receipt.status === '0x0') {
+            await Transaction.updateOne({ _id: tx._id, status: 'pending' }, { $set: { status: 'rejected', note: 'Transaction failed on-chain', updatedAt: new Date() } });
+            continue;
+          }
+          blockNumber = parseInt(receipt.blockNumber, 16);
+          await Transaction.updateOne({ _id: tx._id }, { $set: { blockNumber } });
         }
-      } catch {}
+        if (!blockNumber) continue;
+
+        const confirmations = Math.max(0, tip - blockNumber + 1);
+        const required = tx.requiredConfirmations || requiredConfirmations(tx.network);
+        if (confirmations >= required) { if (await creditDeposit(tx._id, confirmations)) credited++; }
+        else if (confirmations !== tx.confirmations) {
+          await Transaction.updateOne({ _id: tx._id, status: 'pending' }, { $set: { confirmations, updatedAt: new Date() } });
+        }
+      } catch (e) { logError(`${tx.network} confirm`, e.message); }
     }
-    lastScannedBlock.TRC20 = toScan;
   } catch (e) {
-    logOnce('TRC20', `scan error: ${e.message}`);
-  }
+    logError('sweep', e.message);
+  } finally { sweeping = false; }
+  return { checked, credited };
 }
 
-/* ============ Universal transfer handler ============ */
-async function handleTransfer({ network, toAddress, amount, txHash, currency }) {
-  try {
-    if (!toAddress) return;
-    const user = await User.findOne({ [`depositAddresses.${network}`]: toAddress });
-    if (!user) return;
-
-    const exists = await Transaction.findOne({
-      txHash, status: { $in: ['pending', 'completed'] }
-    });
-    if (exists) return;
-
-    const tx = await Transaction.create({
-      user: user._id,
-      type: 'deposit',
-      currency,
-      amount,
-      status: 'pending',
-      network,
-      txHash,
-      address: toAddress,
-      confirmations: 0,
-      requiredConfirmations: REQUIRED_CONFIRMATIONS[network],
-      note: `On-chain ${currency} deposit via ${network}`
-    });
-
-    console.log(`💰 ${amount} ${currency} → ${user.username} (${network})`);
-
-    trackConfirmations(tx._id, txHash, network);
-
-    await notify(user._id, 'deposit', 'Deposit detected',
-      `${amount} ${currency} received — awaiting ${REQUIRED_CONFIRMATIONS[network]} confirmations`);
-  } catch (e) {
-    logOnce(network, `handleTransfer: ${e.message}`);
-  }
-}
-
-/* ============ Confirmation tracker ============ */
-async function trackConfirmations(txId, txHash, network) {
-  const required = REQUIRED_CONFIRMATIONS[network];
-  let attempts = 0;
-
-  const interval = setInterval(async () => {
-    attempts++;
-    if (attempts > 200) { clearInterval(interval); return; }
-
-    try {
-      const tx = await Transaction.findById(txId);
-      if (!tx || tx.status !== 'pending') { clearInterval(interval); return; }
-
-      let confirmations = 0;
-
-      if (network === 'TRC20' && TronWeb) {
-        const tron = new TronWeb({
-          fullHost: 'https://api.trongrid.io',
-          headers: process.env.TRONGRID_API_KEY
-            ? { 'TRON-PRO-API-KEY': process.env.TRONGRID_API_KEY }
-            : {}
-        });
-        const info = await tron.trx.getTransactionInfo(txHash);
-        if (info?.blockNumber) {
-          const cur = await tron.trx.getCurrentBlock();
-          confirmations = cur.block_header.raw_data.number - info.blockNumber;
-        }
-      } else {
-        const { ethers } = require('ethers');
-        const provider = new ethers.JsonRpcProvider(RPC_URLS[network], undefined, {
-          staticNetwork: true,
-          batchMaxCount: 1
-        });
-        const receipt = await provider.getTransactionReceipt(txHash);
-        if (receipt) {
-          const cur = await provider.getBlockNumber();
-          confirmations = cur - receipt.blockNumber;
-        }
-      }
-
-      if (confirmations >= required) {
-        const session = await mongoose.startSession();
-        let creditedUser = null; let creditedAmount = 0; let creditedCurrency = tx.currency;
-        try {
-          await session.withTransaction(async () => {
-            // Only the process that changes pending -> completed is allowed to credit the wallet.
-            const claimed = await Transaction.findOneAndUpdate(
-              { _id: txId, status: 'pending' },
-              { $set: { confirmations, status: 'completed', updatedAt: new Date() } },
-              { new: true, session }
-            );
-            if (!claimed) return;
-            const user = await User.findById(claimed.user).session(session);
-            if (!user) throw new Error('Deposit owner not found');
-            user.set(`balances.${claimed.currency}`, Number(user.balances?.[claimed.currency] || 0) + claimed.amount);
-            await user.save({ session });
-            creditedUser = { id: user._id, username: user.username };
-            creditedAmount = claimed.amount; creditedCurrency = claimed.currency;
-          });
-        } finally { await session.endSession(); }
-        if (creditedUser) {
-          await notify(creditedUser.id, 'deposit', 'Deposit confirmed', `${creditedAmount} ${creditedCurrency} credited to your wallet`);
-          console.log(`✅ Credited ${creditedAmount} ${creditedCurrency} to ${creditedUser.username}`);
-        }
-        clearInterval(interval);
-      } else {
-        await Transaction.updateOne({ _id: txId, status: 'pending' }, { $set: { confirmations, updatedAt: new Date() } });
-      }
-    } catch (e) {
-      logOnce(network, `confirm: ${e.message}`);
-    }
-  }, 15000);
-}
-
-/* ============ Start / stop ============ */
-let scanInterval = null;
-
+/* ---------------- start / stop ---------------- */
+let timer = null;
 function start() {
-  if (scanInterval) return;
-  console.log('🔍 Watcher started (TRC20 polling only — EVM via webhooks)');
-  scanInterval = setInterval(scanTron, 30000);
-  scanTron().catch(() => {});
+  if (timer) return;
+  console.log('🔍 Deposit watcher started (webhooks detect deposits; confirmations are tracked from the database every 30s)');
+  confirmPendingDeposits().catch(() => {});
+  timer = setInterval(() => confirmPendingDeposits().catch(() => {}), 30_000);
 }
+function stop() { if (timer) { clearInterval(timer); timer = null; } }
 
-function stop() {
-  if (scanInterval) { clearInterval(scanInterval); scanInterval = null; }
-}
-
-module.exports = { start, stop, handleTransfer, trackConfirmations };
+module.exports = { start, stop, handleTransfer, markRemoved, confirmPendingDeposits, getTipHeight, findUserByAddress, rpc, RPC_URLS };
